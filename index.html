@@ -518,7 +518,7 @@
   .sc-page { min-width:0; border:1px solid var(--border); border-radius:10px; padding:8px; display:grid; gap:8px; font-size:13px; }
   .sc-page img { width:100%; height:190px; object-fit:contain; background:var(--surface2); border-radius:6px; }
   .sc-page button,.sc-page select { min-width:0; width:100%; }
-  @media(max-width:500px){.sc-modal{padding:0;align-items:stretch}.sc-shell{max-height:100dvh;border-radius:0;width:100%}.sc-body{padding:12px}.sc-head{padding:14px}.sc-page img{height:145px}}
+  @media(max-width:500px){.sc-modal{padding:0;align-items:stretch}.sc-shell{max-height:100dvh;border-radius:0;width:100%;max-width:100vw;overflow-x:hidden}.sc-body{padding:12px;min-width:0}.sc-head{padding:14px}.sc-pages{grid-template-columns:minmax(0,1fr)}.sc-page img{height:45dvh}.sc-page select{max-width:100%}.sc-page button{min-width:0}}
 
 .sc-page.sc-expanded{grid-column:1/-1}.sc-page.sc-expanded img{height:auto;max-height:70dvh}
 
@@ -674,7 +674,7 @@
       <section id="sc-edit" hidden>
         <div class="sc-edit-wrap"><canvas id="sc-edit-canvas" aria-label="Imagem com quatro cantos ajustáveis"></canvas></div>
         <div class="sc-actions"><button onclick="Scan.rotate()">Girar 90°</button><button onclick="Scan.reset()">Recorte inteiro</button><button onclick="Scan.retake()">Refazer</button></div>
-        <label class="sc-filter-label">Tratamento da imagem <select id="sc-filter"><option value="document">Documento nítido (recomendado)</option><option value="faded">Realçar texto desbotado</option><option value="color">Cores naturais</option><option value="gray">Cinza suave</option><option value="bw">Preto e branco puro</option><option value="original">Sem tratamento</option></select></label>
+        <label class="sc-filter-label">Tratamento da imagem <select id="sc-filter"><option value="document">Documento limpo (recomendado)</option><option value="faded">Realçar texto desbotado</option><option value="contrast">Contraste forte (anterior)</option><option value="color">Cores naturais</option><option value="gray">Cinza suave</option><option value="bw">Preto e branco puro</option><option value="original">Sem tratamento</option></select></label>
         <button class="sc-primary sc-wide" onclick="Scan.accept()">Confirmar página</button>
       </section>
       <section id="sc-review" hidden>
@@ -1617,7 +1617,38 @@ const Scan = (() => {
     }
     return dst;
   }
+  // Document cleanup: separate fine ink strokes from broader paper wrinkles.
+  // A small-scale background map follows folds, rather than enhancing them.
+  function cleanDocument(src,mode){
+    const {width:w,height:h}=src,n=w*h,c=canvas(w,h),ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(src,0,0);
+    const im=ctx.getImageData(0,0,w,h),d=im.data,raw=new Uint8Array(n),tmp=new Uint8Array(n),smooth=new Uint8Array(n);
+    for(let i=0;i<n;i++){const j=i*4;raw[i]=(77*d[j]+150*d[j+1]+29*d[j+2])>>8;}
+    // Light separable Gaussian smoothing to reduce sensor/JPEG noise, not ink edges.
+    for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x;tmp[i]=Math.round((raw[y*w+Math.max(0,x-1)]+2*raw[i]+raw[y*w+Math.min(w-1,x+1)])/4);}
+    for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x;smooth[i]=Math.round((tmp[Math.max(0,y-1)*w+x]+2*tmp[i]+tmp[Math.min(h-1,y+1)*w+x])/4);}
+    function closing(input,r){let a=morphology(input,w,h,r,true,true);a=morphology(a,w,h,r,false,true);a=morphology(a,w,h,r,true,false);return morphology(a,w,h,r,false,false);}
+    const short=Math.max(3,Math.min(22,Math.round(Math.min(w,h)*.007))),wide=Math.max(12,Math.min(75,Math.round(Math.min(w,h)*.027)));
+    const local=closing(smooth,short),broad=closing(smooth,wide),hist=new Uint32Array(256);
+    for(let i=0;i<n;i++)hist[Math.max(0,local[i]-smooth[i])]++;
+    let count=0,noise=0;for(let q=0;q<256;q++){count+=hist[q];if(count>=n*.85){noise=q;break;}}
+    const faded=mode==='faded',floor=faded?Math.max(1.8,Math.min(6,noise*1.15)):Math.max(4,Math.min(9,noise*1.65));
+    for(let i=0;i<n;i++){
+      const v=faded?smooth[i]:.78*raw[i]+.22*smooth[i],b=broad[i],l=local[i],j=i*4;
+      // Only retain broad dark areas if their contrast is characteristic of ink.
+      const localInk=Math.max(0,l-v),solidInk=Math.max(0,b-v-b*.26)*1.6;
+      // Keep a fraction of original detail to protect fine strokes without amplifying noise.
+      const detail=faded?Math.max(0,v-raw[i])*.14:0;
+      const evidence=Math.max(localInk,solidInk)+detail;
+      const range=faded?Math.max(23,38-floor):Math.max(36,53-floor);
+      const ink=Math.max(0,Math.min(1,(evidence-floor)/range));
+      const lum=255*(1-Math.pow(ink,faded?.92:1.02));
+      d[j]=d[j+1]=d[j+2]=lum;
+    }
+    ctx.putImageData(im,0,0);return c;
+  }
+
   function filterImage(src,mode){
+    if(mode==='document'||mode==='faded')return cleanDocument(src,mode);
     if(mode==='original')return src;
     const {width:w,height:h}=src,c=canvas(w,h),ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(src,0,0);
     const im=ctx.getImageData(0,0,w,h),d=im.data,n=w*h,gray=new Uint8Array(n),hist=new Uint32Array(256);
@@ -1726,8 +1757,8 @@ const Scan = (() => {
     catch(e){if(token!==state.token)return;stop();stage('review');status('Não foi possível acessar a câmera ao vivo. Libere a permissão de câmera do navegador ou use Tirar foto.');}
   }
   function drawQuad(ctx,p,w,h,handles=false){
-    if(!p)return;ctx.beginPath();p.forEach((a,i)=>i?ctx.lineTo(a.x*w,a.y*h):ctx.moveTo(a.x*w,a.y*h));ctx.closePath();ctx.lineWidth=Math.max(3,w*.008);ctx.strokeStyle=p.neuralSuggested?'#f8b84b':'#36ed9a';ctx.fillStyle=p.neuralSuggested?'rgba(248,184,75,.13)':'rgba(35,210,135,.13)';ctx.fill();ctx.stroke();
-    if(handles)for(const a of p){ctx.beginPath();ctx.arc(a.x*w,a.y*h,Math.max(9,w*.018),0,Math.PI*2);ctx.fillStyle='#fff';ctx.fill();ctx.stroke();}
+    if(!p)return;ctx.beginPath();p.forEach((a,i)=>i?ctx.lineTo(a.x*w,a.y*h):ctx.moveTo(a.x*w,a.y*h));ctx.closePath();ctx.lineWidth=Math.max(1.4,Math.min(2.5,w*.0028));ctx.strokeStyle=p.neuralSuggested?'#f8b84b':'#36ed9a';ctx.fillStyle=p.neuralSuggested?'rgba(248,184,75,.06)':'rgba(35,210,135,.06)';ctx.fill();ctx.stroke();
+    if(handles)for(const a of p){ctx.beginPath();ctx.arc(a.x*w,a.y*h,Math.max(5,w*.009),0,Math.PI*2);ctx.fillStyle='#fff';ctx.fill();ctx.stroke();}
   }
   function liveTick(){
     const v=$('sc-video');if(!v.videoWidth||state.stage!=='live')return;
